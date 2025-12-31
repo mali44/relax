@@ -1,0 +1,8 @@
+# HTTP/HTTPS Servers
+# Usage: relax load <interface> <in|out> http
+# Example: relax load eth0 in http
+80/tcp
+443/tcp
+8000/tcp
+8080/tcp
+8443/tcp

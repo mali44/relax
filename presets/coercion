@@ -1,0 +1,6 @@
+# Coercion Attacks (PetitPotam, PrinterBug, DFSCoerce)
+# Usage: relax load <interface> <in|out> coercion
+# Example: relax load eth0 in coercion
+445/tcp
+139/tcp
+80/tcp

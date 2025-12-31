@@ -1,0 +1,100 @@
+# =============================================================================
+# RELAX - RELAX Eases Lockdown And Xgress
+# Configuration File
+# =============================================================================
+#
+# Port rules are stored in:
+#   - base.conf   : Permanent rules (survive 'relax reset')
+#   - active.conf : Temporary rules (cleared on 'relax reset')
+#
+# Command Examples:
+#   relax add eth0 in 443           # Allow incoming TCP 443 on eth0
+#   relax add eth0 out 22           # Allow outgoing TCP 22 on eth0
+#   relax add eth0 in 137/udp       # Allow incoming UDP 137 on eth0
+#   relax remove eth0 in 443        # Remove incoming 443 from eth0
+#   relax load eth0 in responder    # Load responder preset for ingress
+#   relax load eth0 out http        # Load http preset for egress
+#
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# INTERFACE DEFINITIONS
+# -----------------------------------------------------------------------------
+# Define each interface with ingress/egress policy:
+#
+#   all   : Allow all traffic (no restrictions)
+#   ports : Only allow ports defined in base.conf + active.conf
+#   none  : Block all traffic
+#
+# Example configurations:
+#
+#   # Management VPN - full access both ways
+#   wg0:
+#     ingress: all
+#     egress: all
+#
+#   # Target network - controlled ingress, open egress
+#   eth0:
+#     ingress: ports
+#     egress: all
+#
+#   # Restricted interface - controlled both ways
+#   wlan1:
+#     ingress: ports
+#     egress: ports
+#
+#   # Isolated interface - no traffic allowed
+#   eth2:
+#     ingress: none
+#     egress: none
+# -----------------------------------------------------------------------------
+
+interfaces:
+  # WireGuard VPN - Full management access
+  wg0:
+    ingress: all
+    egress: all
+
+  # OpenVPN tunnel
+  tun0:
+    ingress: all
+    egress: all
+
+  # Physical ethernet - Target network
+  eth0:
+    ingress: ports
+    egress: all
+
+  eth1:
+    ingress: ports
+    egress: all
+
+  # WiFi interface
+  wlan0:
+    ingress: ports
+    egress: all
+
+# -----------------------------------------------------------------------------
+# DEFAULT POLICY
+# -----------------------------------------------------------------------------
+# Policy for interfaces NOT listed above
+
+default_policy:
+  ingress: none
+  egress: none
+
+# -----------------------------------------------------------------------------
+# STATEFUL FIREWALL
+# -----------------------------------------------------------------------------
+# Allow established/related connections (required for responses to outbound)
+
+stateful: true
+
+# -----------------------------------------------------------------------------
+# LOGGING
+# -----------------------------------------------------------------------------
+
+logging:
+  enabled: false
+  limit: "5/min"
+  prefix: "[RELAX] "

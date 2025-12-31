@@ -1,0 +1,5 @@
+# DNS Spoofing / Relay
+# Usage: relax load <interface> <in|out> dns
+# Example: relax load eth0 in dns
+53/tcp
+53/udp

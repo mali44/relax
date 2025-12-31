@@ -1,0 +1,7 @@
+# SMB Relay Attack
+# Usage: relax load <interface> <in|out> smb
+# Example: relax load eth0 in smb
+445/tcp
+139/tcp
+137/udp
+138/udp

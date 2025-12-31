@@ -1,0 +1,620 @@
+#!/bin/bash
+
+# =============================================================================
+# RELAX - RELAX Eases Lockdown And Xgress
+# Drop box firewall framework for pentesters
+# https://github.com/YOUR_USERNAME/relax
+# =============================================================================
+
+VERSION="1.1.0"
+RELAX_DIR="/etc/relax"
+CONFIG="$RELAX_DIR/config.yml"
+BASE_CONF="$RELAX_DIR/base.conf"
+ACTIVE_CONF="$RELAX_DIR/active.conf"
+PRESETS_DIR="$RELAX_DIR/presets"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# -----------------------------------------------------------------------------
+# Helper Functions
+# -----------------------------------------------------------------------------
+
+print_banner() {
+    echo -e "${BLUE}"
+    echo '  ____  _____ _        _    __  __'
+    echo ' |  _ \| ____| |      / \   \ \/ /'
+    echo ' | |_) |  _| | |     / _ \   \  / '
+    echo ' |  _ <| |___| |___ / ___ \  /  \ '
+    echo ' |_| \_\_____|_____/_/   \_\/_/\_\'
+    echo -e "${NC}"
+    echo -e " ${YELLOW}RELAX Eases Lockdown And Xgress${NC} v${VERSION}"
+    echo ""
+}
+
+log_success() { echo -e "${GREEN}[+]${NC} $1"; }
+log_info() { echo -e "${BLUE}[*]${NC} $1"; }
+log_warn() { echo -e "${YELLOW}[!]${NC} $1"; }
+log_error() { echo -e "${RED}[-]${NC} $1"; }
+
+check_root() {
+    if [ "$EUID" -ne 0 ]; then
+        log_error "Please run as root"
+        exit 1
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Config Parser
+# -----------------------------------------------------------------------------
+
+# Get list of interfaces from config
+get_interfaces() {
+    awk '/^interfaces:/,/^[a-z_]+:/ {
+        if (/^  [a-zA-Z]/ && !/ingress:/ && !/egress:/) {
+            gsub(/^  /, ""); gsub(/:.*/, ""); print
+        }
+    }' "$CONFIG" | grep -v "^$"
+}
+
+# Get ingress policy for interface
+get_ingress() {
+    local iface="$1"
+    awk -v iface="$iface" '
+        $0 ~ "^  "iface":" { found=1; next }
+        found && /ingress:/ { gsub(/.*ingress:[[:space:]]*/, ""); print; exit }
+        found && /^  [a-zA-Z]/ { exit }
+    ' "$CONFIG"
+}
+
+# Get egress policy for interface
+get_egress() {
+    local iface="$1"
+    awk -v iface="$iface" '
+        $0 ~ "^  "iface":" { found=1; next }
+        found && /egress:/ { gsub(/.*egress:[[:space:]]*/, ""); print; exit }
+        found && /^  [a-zA-Z]/ { exit }
+    ' "$CONFIG"
+}
+
+# Get default ingress policy
+get_default_ingress() {
+    awk '/^default_policy:/,/^[a-z]/ {
+        if (/ingress:/) { gsub(/.*ingress:[[:space:]]*/, ""); print; exit }
+    }' "$CONFIG"
+}
+
+# Get default egress policy
+get_default_egress() {
+    awk '/^default_policy:/,/^[a-z]/ {
+        if (/egress:/) { gsub(/.*egress:[[:space:]]*/, ""); print; exit }
+    }' "$CONFIG"
+}
+
+# Check if stateful is enabled
+is_stateful() {
+    grep -q "^stateful:[[:space:]]*true" "$CONFIG" && echo "true" || echo "false"
+}
+
+# Check if logging is enabled
+is_logging_enabled() {
+    awk '/^logging:/,/^[a-z_]+:/ {
+        if (/enabled:[[:space:]]*true/) { print "true"; exit }
+    }' "$CONFIG"
+}
+
+get_log_limit() {
+    awk '/^logging:/,/^[a-z_]+:/ {
+        if (/limit:/) { gsub(/.*limit:[[:space:]]*"?/, ""); gsub(/".*/, ""); print; exit }
+    }' "$CONFIG"
+}
+
+get_log_prefix() {
+    awk '/^logging:/,/^[a-z_]+:/ {
+        if (/prefix:/) { gsub(/.*prefix:[[:space:]]*"/, ""); gsub(/".*/, ""); print; exit }
+    }' "$CONFIG"
+}
+
+# -----------------------------------------------------------------------------
+# Firewall Functions
+# -----------------------------------------------------------------------------
+
+# Helper: Apply port rules from a config file for a specific interface and direction
+# Usage: apply_ports_from_file <file> <interface> <direction>
+apply_ports_from_file() {
+    local file="$1"
+    local target_iface="$2"
+    local target_direction="$3"
+
+    [ ! -f "$file" ] && return
+
+    while IFS= read -r line; do
+        [[ "$line" =~ ^#.*$ ]] && continue
+        [[ -z "$line" ]] && continue
+
+        # Parse format: interface:direction:port/proto
+        local line_iface=$(echo "$line" | cut -d':' -f1)
+        local line_direction=$(echo "$line" | cut -d':' -f2)
+        local port_proto=$(echo "$line" | cut -d':' -f3)
+
+        # Skip if not matching interface and direction
+        [ "$line_iface" != "$target_iface" ] && continue
+        [ "$line_direction" != "$target_direction" ] && continue
+
+        local port=$(echo "$port_proto" | cut -d'/' -f1)
+        local proto=$(echo "$port_proto" | cut -d'/' -f2)
+
+        if [ "$target_direction" = "in" ]; then
+            iptables -A INPUT -i "$target_iface" -p "$proto" --dport "$port" -j ACCEPT
+        else
+            iptables -A OUTPUT -o "$target_iface" -p "$proto" --dport "$port" -j ACCEPT
+        fi
+    done < "$file"
+}
+
+apply_rules() {
+    check_root
+
+    log_info "Applying firewall rules..."
+
+    # Flush existing rules
+    iptables -F
+    iptables -X
+
+    # Default policies - DROP everything, we'll allow explicitly
+    iptables -P INPUT DROP
+    iptables -P FORWARD DROP
+    iptables -P OUTPUT DROP
+
+    # Allow loopback
+    iptables -A INPUT -i lo -j ACCEPT
+    iptables -A OUTPUT -o lo -j ACCEPT
+
+    # Stateful firewall
+    if [ "$(is_stateful)" = "true" ]; then
+        iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+        iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+    fi
+
+    # Process each interface
+    while IFS= read -r iface; do
+        [ -z "$iface" ] && continue
+
+        local ingress=$(get_ingress "$iface")
+        local egress=$(get_egress "$iface")
+
+        # Apply ingress rules
+        case "$ingress" in
+            all)
+                iptables -A INPUT -i "$iface" -j ACCEPT
+                ;;
+            ports)
+                # Apply ingress ports from base.conf and active.conf
+                apply_ports_from_file "$BASE_CONF" "$iface" "in"
+                apply_ports_from_file "$ACTIVE_CONF" "$iface" "in"
+                ;;
+            none|"")
+                # Explicitly drop (already default)
+                ;;
+        esac
+
+        # Apply egress rules
+        case "$egress" in
+            all)
+                iptables -A OUTPUT -o "$iface" -j ACCEPT
+                ;;
+            ports)
+                # Apply egress ports from base.conf and active.conf
+                apply_ports_from_file "$BASE_CONF" "$iface" "out"
+                apply_ports_from_file "$ACTIVE_CONF" "$iface" "out"
+                ;;
+            none|"")
+                # Explicitly drop (already default)
+                ;;
+        esac
+
+    done <<< "$(get_interfaces)"
+
+    # Logging
+    if [ "$(is_logging_enabled)" = "true" ]; then
+        local limit=$(get_log_limit)
+        local prefix=$(get_log_prefix)
+        [ -z "$limit" ] && limit="5/min"
+        [ -z "$prefix" ] && prefix="[RELAX] "
+        iptables -A INPUT -m limit --limit "$limit" -j LOG --log-prefix "${prefix}IN: "
+        iptables -A OUTPUT -m limit --limit "$limit" -j LOG --log-prefix "${prefix}OUT: "
+    fi
+
+    # Save for persistence
+    if command -v netfilter-persistent &> /dev/null; then
+        netfilter-persistent save 2>/dev/null
+    else
+        iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+    fi
+
+    log_success "Firewall rules applied"
+}
+
+# -----------------------------------------------------------------------------
+# Commands
+# -----------------------------------------------------------------------------
+
+# Helper: Get ports for a specific interface and direction from a config file
+get_ports_for_iface() {
+    local file="$1"
+    local target_iface="$2"
+    local target_direction="$3"
+
+    [ ! -f "$file" ] && return
+
+    while IFS= read -r line; do
+        [[ "$line" =~ ^#.*$ ]] && continue
+        [[ -z "$line" ]] && continue
+
+        local line_iface=$(echo "$line" | cut -d':' -f1)
+        local line_direction=$(echo "$line" | cut -d':' -f2)
+        local port_proto=$(echo "$line" | cut -d':' -f3)
+
+        if [ "$line_iface" = "$target_iface" ] && [ "$line_direction" = "$target_direction" ]; then
+            echo "$port_proto"
+        fi
+    done < "$file"
+}
+
+cmd_status() {
+    print_banner
+
+    echo -e "${YELLOW}=== Interface Configuration ===${NC}"
+    echo ""
+    printf "  ${CYAN}%-12s %-10s %-10s${NC}\n" "INTERFACE" "INGRESS" "EGRESS"
+    printf "  %-12s %-10s %-10s\n" "-----------" "---------" "---------"
+
+    while IFS= read -r iface; do
+        [ -z "$iface" ] && continue
+        local ingress=$(get_ingress "$iface")
+        local egress=$(get_egress "$iface")
+        [ -z "$ingress" ] && ingress="(default)"
+        [ -z "$egress" ] && egress="(default)"
+
+        # Color code
+        case "$ingress" in
+            all) ing_color="${GREEN}" ;;
+            ports) ing_color="${YELLOW}" ;;
+            none) ing_color="${RED}" ;;
+            *) ing_color="${NC}" ;;
+        esac
+        case "$egress" in
+            all) eg_color="${GREEN}" ;;
+            ports) eg_color="${YELLOW}" ;;
+            none) eg_color="${RED}" ;;
+            *) eg_color="${NC}" ;;
+        esac
+
+        printf "  %-12s ${ing_color}%-10s${NC} ${eg_color}%-10s${NC}\n" "$iface" "$ingress" "$egress"
+    done <<< "$(get_interfaces)"
+
+    echo ""
+    echo -e "  Default policy: ingress=$(get_default_ingress), egress=$(get_default_egress)"
+    echo ""
+
+    echo -e "${YELLOW}=== Port Rules ===${NC}"
+    echo ""
+
+    # Show base ports (permanent)
+    echo -e "${GREEN}Base ports (permanent):${NC}"
+    local base_count=0
+    while IFS= read -r iface; do
+        [ -z "$iface" ] && continue
+        local in_ports=$(get_ports_for_iface "$BASE_CONF" "$iface" "in")
+        local out_ports=$(get_ports_for_iface "$BASE_CONF" "$iface" "out")
+
+        if [ -n "$in_ports" ] || [ -n "$out_ports" ]; then
+            echo -e "  ${CYAN}$iface${NC}:"
+            if [ -n "$in_ports" ]; then
+                echo -e "    ${GREEN}IN:${NC}  $(echo $in_ports | tr '\n' ' ')"
+                ((base_count++))
+            fi
+            if [ -n "$out_ports" ]; then
+                echo -e "    ${BLUE}OUT:${NC} $(echo $out_ports | tr '\n' ' ')"
+                ((base_count++))
+            fi
+        fi
+    done <<< "$(get_interfaces)"
+    [ $base_count -eq 0 ] && echo "  (none)"
+    echo ""
+
+    # Show active ports (engagement)
+    echo -e "${BLUE}Active ports (engagement):${NC}"
+    local active_count=0
+    while IFS= read -r iface; do
+        [ -z "$iface" ] && continue
+        local in_ports=$(get_ports_for_iface "$ACTIVE_CONF" "$iface" "in")
+        local out_ports=$(get_ports_for_iface "$ACTIVE_CONF" "$iface" "out")
+
+        if [ -n "$in_ports" ] || [ -n "$out_ports" ]; then
+            echo -e "  ${CYAN}$iface${NC}:"
+            if [ -n "$in_ports" ]; then
+                echo -e "    ${GREEN}IN:${NC}  $(echo $in_ports | tr '\n' ' ')"
+                ((active_count++))
+            fi
+            if [ -n "$out_ports" ]; then
+                echo -e "    ${BLUE}OUT:${NC} $(echo $out_ports | tr '\n' ' ')"
+                ((active_count++))
+            fi
+        fi
+    done <<< "$(get_interfaces)"
+    [ $active_count -eq 0 ] && echo "  (none)"
+    echo ""
+
+    echo -e "${YELLOW}=== iptables Rules ===${NC}"
+    echo ""
+    echo "INPUT chain:"
+    iptables -L INPUT -n --line-numbers 2>/dev/null | head -20 || log_warn "Cannot read iptables (need root?)"
+    echo ""
+    echo "OUTPUT chain:"
+    iptables -L OUTPUT -n --line-numbers 2>/dev/null | head -20 || true
+}
+
+cmd_add() {
+    check_root
+    if [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ]; then
+        echo "Usage: relax add <interface> <in|out> <port>[/proto]"
+        echo ""
+        echo "Examples:"
+        echo "  relax add eth0 in 443           # Allow incoming 443 on eth0"
+        echo "  relax add eth0 out 22           # Allow outgoing 22 on eth0"
+        echo "  relax add eth0 in 137/udp       # Allow incoming UDP 137 on eth0"
+        exit 1
+    fi
+
+    local iface="$1"
+    local direction="$2"
+    local port="$3"
+
+    # Validate direction
+    if [[ "$direction" != "in" && "$direction" != "out" ]]; then
+        log_error "Direction must be 'in' or 'out'"
+        exit 1
+    fi
+
+    if [[ "$port" == *"/"* ]]; then
+        entry="${iface}:${direction}:${port}"
+    else
+        entry="${iface}:${direction}:${port}/tcp"
+    fi
+
+    if ! grep -qx "$entry" "$ACTIVE_CONF" 2>/dev/null; then
+        echo "$entry" >> "$ACTIVE_CONF"
+        log_success "Added $entry"
+    else
+        log_warn "$entry already active"
+    fi
+    apply_rules
+}
+
+cmd_remove() {
+    check_root
+    if [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ]; then
+        echo "Usage: relax remove <interface> <in|out> <port>[/proto]"
+        echo ""
+        echo "Examples:"
+        echo "  relax remove eth0 in 443        # Remove incoming 443 from eth0"
+        echo "  relax remove eth0 out 22        # Remove outgoing 22 from eth0"
+        exit 1
+    fi
+
+    local iface="$1"
+    local direction="$2"
+    local port="$3"
+
+    # Validate direction
+    if [[ "$direction" != "in" && "$direction" != "out" ]]; then
+        log_error "Direction must be 'in' or 'out'"
+        exit 1
+    fi
+
+    if [[ "$port" == *"/"* ]]; then
+        entry="${iface}:${direction}:${port}"
+    else
+        entry="${iface}:${direction}:${port}/tcp"
+    fi
+
+    sed -i "\|^$entry$|d" "$ACTIVE_CONF"
+    log_success "Removed $entry"
+    apply_rules
+}
+
+cmd_load() {
+    check_root
+    if [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ]; then
+        echo "Usage: relax load <interface> <in|out> <preset>"
+        echo ""
+        echo "Examples:"
+        echo "  relax load eth0 in responder    # Load responder for ingress"
+        echo "  relax load eth0 out http        # Load http for egress"
+        echo ""
+        echo "Available presets:"
+        ls -1 "$PRESETS_DIR" 2>/dev/null
+        exit 1
+    fi
+
+    local iface="$1"
+    local direction="$2"
+    local preset_name="$3"
+    local preset="$PRESETS_DIR/$preset_name"
+
+    # Validate direction
+    if [[ "$direction" != "in" && "$direction" != "out" ]]; then
+        log_error "Direction must be 'in' or 'out'"
+        exit 1
+    fi
+
+    if [ ! -f "$preset" ]; then
+        log_error "Preset not found: $preset_name"
+        echo "Available presets:"
+        ls -1 "$PRESETS_DIR"
+        exit 1
+    fi
+
+    local count=0
+    while IFS= read -r line; do
+        [[ "$line" =~ ^#.*$ ]] && continue
+        [[ -z "$line" ]] && continue
+        entry="${iface}:${direction}:${line}"
+        if ! grep -qx "$entry" "$ACTIVE_CONF" 2>/dev/null; then
+            echo "$entry" >> "$ACTIVE_CONF"
+            ((count++))
+        fi
+    done < "$preset"
+
+    log_success "Loaded preset '$preset_name' ($direction) on $iface ($count ports added)"
+    apply_rules
+}
+
+cmd_unload() {
+    check_root
+    if [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ]; then
+        echo "Usage: relax unload <interface> <in|out> <preset>"
+        echo ""
+        echo "Examples:"
+        echo "  relax unload eth0 in responder  # Unload responder from ingress"
+        echo "  relax unload eth0 out http      # Unload http from egress"
+        exit 1
+    fi
+
+    local iface="$1"
+    local direction="$2"
+    local preset_name="$3"
+    local preset="$PRESETS_DIR/$preset_name"
+
+    # Validate direction
+    if [[ "$direction" != "in" && "$direction" != "out" ]]; then
+        log_error "Direction must be 'in' or 'out'"
+        exit 1
+    fi
+
+    if [ ! -f "$preset" ]; then
+        log_error "Preset not found: $preset_name"
+        exit 1
+    fi
+
+    while IFS= read -r line; do
+        [[ "$line" =~ ^#.*$ ]] && continue
+        [[ -z "$line" ]] && continue
+        entry="${iface}:${direction}:${line}"
+        sed -i "\|^$entry$|d" "$ACTIVE_CONF"
+    done < "$preset"
+
+    log_success "Unloaded preset '$preset_name' ($direction) from $iface"
+    apply_rules
+}
+
+cmd_reset() {
+    check_root
+    log_info "Clearing all active ports..."
+    grep '^#' "$ACTIVE_CONF" > "$ACTIVE_CONF.tmp" 2>/dev/null || true
+    mv "$ACTIVE_CONF.tmp" "$ACTIVE_CONF"
+    apply_rules
+    log_success "Reset complete - only base ports active"
+}
+
+cmd_presets() {
+    print_banner
+    echo -e "${YELLOW}Available Presets:${NC}"
+    echo ""
+    for p in "$PRESETS_DIR"/*; do
+        [ ! -f "$p" ] && continue
+        name=$(basename "$p")
+        desc=$(head -1 "$p" | sed 's/^#[[:space:]]*//')
+        echo -e "${GREEN}[$name]${NC} - $desc"
+        grep -v '^#' "$p" | grep -v '^$' | sed 's/^/  /'
+        echo ""
+    done
+}
+
+cmd_reload() {
+    check_root
+    apply_rules
+}
+
+cmd_config() {
+    if [ -z "$1" ]; then
+        cat "$CONFIG"
+    else
+        ${EDITOR:-nano} "$CONFIG"
+        log_info "Run 'relax reload' to apply changes"
+    fi
+}
+
+cmd_interfaces() {
+    echo -e "${YELLOW}Configured interfaces:${NC}"
+    echo ""
+    printf "  ${CYAN}%-12s %-10s %-10s${NC}\n" "INTERFACE" "INGRESS" "EGRESS"
+    printf "  %-12s %-10s %-10s\n" "-----------" "---------" "---------"
+    
+    while IFS= read -r iface; do
+        [ -z "$iface" ] && continue
+        local ingress=$(get_ingress "$iface")
+        local egress=$(get_egress "$iface")
+        printf "  %-12s %-10s %-10s\n" "$iface" "$ingress" "$egress"
+    done <<< "$(get_interfaces)"
+    echo ""
+    echo -e "${YELLOW}Available system interfaces:${NC}"
+    ip -o link show | awk -F': ' '{print "  " $2}' | grep -v "^  lo$"
+}
+
+cmd_help() {
+    print_banner
+    echo "Usage: relax <command> [args]"
+    echo ""
+    echo "Commands:"
+    echo "  status                              Show current firewall state"
+    echo "  interfaces                          List configured and available interfaces"
+    echo "  add <iface> <in|out> <port>         Add a port rule"
+    echo "  remove <iface> <in|out> <port>      Remove a port rule"
+    echo "  load <iface> <in|out> <preset>      Load a preset"
+    echo "  unload <iface> <in|out> <preset>    Unload a preset"
+    echo "  reset                               Clear all active ports"
+    echo "  reload                              Reload firewall rules"
+    echo "  presets                             List available presets"
+    echo "  config [edit]                       View or edit configuration"
+    echo "  help                                Show this help"
+    echo "  version                             Show version"
+    echo ""
+    echo "Examples:"
+    echo "  relax add eth0 in 443               # Allow incoming TCP 443 on eth0"
+    echo "  relax add eth0 out 22               # Allow outgoing TCP 22 on eth0"
+    echo "  relax add eth0 in 137/udp           # Allow incoming UDP 137 on eth0"
+    echo "  relax remove eth0 in 443            # Remove incoming TCP 443 from eth0"
+    echo "  relax load eth0 in responder        # Load responder preset for ingress"
+    echo "  relax load eth0 out http            # Load http preset for egress"
+    echo "  relax unload eth0 in responder      # Unload responder from ingress"
+    echo "  relax reset                         # Clear all active ports"
+    echo ""
+    echo "Config: $CONFIG"
+}
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+
+case "$1" in
+    status)      cmd_status ;;
+    interfaces)  cmd_interfaces ;;
+    add)         cmd_add "$2" "$3" "$4" ;;
+    remove)      cmd_remove "$2" "$3" "$4" ;;
+    load)        cmd_load "$2" "$3" "$4" ;;
+    unload)      cmd_unload "$2" "$3" "$4" ;;
+    reset)       cmd_reset ;;
+    reload)      cmd_reload ;;
+    presets)     cmd_presets ;;
+    config)      cmd_config "$2" ;;
+    version)     echo "RELAX v${VERSION}" ;;
+    help|--help|-h) cmd_help ;;
+    *)           cmd_help ;;
+esac

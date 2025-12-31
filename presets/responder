@@ -1,0 +1,17 @@
+# Responder / LLMNR / NBT-NS / WPAD poisoning
+# Usage: relax load <interface> <in|out> responder
+# Example: relax load eth0 in responder
+137/udp
+138/udp
+139/tcp
+445/tcp
+5355/udp
+5353/udp
+80/tcp
+21/tcp
+25/tcp
+110/tcp
+143/tcp
+389/tcp
+1433/tcp
+3306/tcp

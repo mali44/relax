@@ -1,0 +1,6 @@
+# LDAP Relay Attack
+# Usage: relax load <interface> <in|out> ldap
+# Example: relax load eth0 in ldap
+389/tcp
+636/tcp
+389/udp
